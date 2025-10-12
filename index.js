@@ -4,6 +4,11 @@ const cors = require("cors");
 const path = require("path");
 require('dotenv').config();
 
+// Import Helper Classes
+const SalesforceClient = require('./JSHelperClass/SalesforceClient');
+const DataTransfer = require('./JSHelperClass/DataTransfer');
+const OAuthHandler = require('./JSHelperClass/OAuthHandler');
+
 const CLIENT_ID = process.env.CLIENT_ID;
 const CLIENT_SECRET = process.env.CLIENT_SECRET;
 const REDIRECT_URI = process.env.REDIRECT_URI;
@@ -12,7 +17,20 @@ const app = express();
 
 const PORT = process.env.PORT || 5000;
 
+// Store credentials
 let accessTokens = { source: null, target: null };
+
+// Initialize OAuth Handler
+const oauthHandler = new OAuthHandler(CLIENT_ID, CLIENT_SECRET, REDIRECT_URI);
+
+// Helper function to get Salesforce client
+function getSalesforceClient(type) {
+  const creds = accessTokens[type];
+  if (!creds) {
+    throw new Error(`${type} org not connected`);
+  }
+  return new SalesforceClient(creds.access_token, creds.instance_url);
+}
 
 app.use(cors());
 app.use(express.json());
@@ -20,70 +38,223 @@ app.use(express.json());
 // Step 1: Start OAuth flow
 app.get("/auth/start", (req, res) => {
   const { domain, type } = req.query;
-  if (!domain || !type) return res.status(400).json({ error: "Missing parameters" });
+  
+  console.log('\n🔵 [AUTH START] Initiating OAuth flow');
+  console.log(`   Domain: ${domain}`);
+  console.log(`   Org Type: ${type}`);
+  
+  if (!domain || !type) {
+    console.log('❌ [AUTH START] Missing parameters');
+    return res.status(400).json({ error: "Missing parameters" });
+  }
 
-  const authUrl = `${domain}/services/oauth2/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=full%20refresh_token&state=${type}`;
+  const authUrl = oauthHandler.generateAuthUrl(domain, type);
+  console.log(`✅ [AUTH START] OAuth URL generated for ${type} org`);
+  
   res.json({ authUrl });
 });
 
 // Step 2: Salesforce callback
 app.get("/oauth/callback", async (req, res) => {
   const { code, state } = req.query;
-  if (!code) return res.send("No authorization code received");
+  
+  console.log('\n🔵 [OAUTH CALLBACK] Processing authorization callback');
+  console.log(`   Org Type: ${state}`);
+  
+  if (!code) {
+    console.log('❌ [OAUTH CALLBACK] No authorization code received');
+    return res.send("No authorization code received");
+  }
 
   try {
-    const params = new URLSearchParams({
-      grant_type: "authorization_code",
-      code,
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-      redirect_uri: REDIRECT_URI,
-    });
+    console.log('🔄 [OAUTH CALLBACK] Exchanging code for access token...');
+    
+    // Exchange code for access token using helper class
+    const tokens = await oauthHandler.exchangeCodeForToken(code);
+    
+    // Store credentials
+    accessTokens[state] = {
+      access_token: tokens.accessToken,
+      instance_url: tokens.instanceUrl
+    };
+    
+    console.log(`✅ [OAUTH CALLBACK] ${state.toUpperCase()} Org Connected Successfully!`);
+    console.log(`   Instance URL: ${tokens.instanceUrl}`);
+    console.log(`   Access Token: ${tokens.accessToken.substring(0, 20)}...`);
 
-    const tokenRes = await axios.post("https://login.salesforce.com/services/oauth2/token", params);
-    const { access_token, instance_url } = tokenRes.data;
-
-    accessTokens[state] = { access_token, instance_url };
-    console.log(`✅ ${state.toUpperCase()} Org Connected!`);
-    console.log("Access Token:", access_token);
-    console.log("Instance URL:", instance_url);
-
-    // Redirect popup to the success HTML page with org info
+    // Redirect popup to success page
     res.redirect(`/oauth/success?org=${state}`);
   } catch (err) {
-    console.error(err.response?.data || err.message);
+    console.error(`❌ [OAUTH CALLBACK] Error: ${err.message}`);
     res.send("Error exchanging authorization code for access token.");
   }
 });
 
-// Oauth Success 
+// OAuth Success 
 app.get("/oauth/success", (req, res) => {
   const { org } = req.query;
-  // Respond with a **tiny JS page** that runs in the popup
-  res.send(`
-    <script>
-      window.opener.postMessage({ status: "connected", org: "${org}" }, "*");
-      window.close();
-    </script>
-  `);
+  
+  console.log(`🟢 [OAUTH SUCCESS] ${org} org authentication completed - closing popup`);
+  
+  const successHtml = oauthHandler.generateSuccessHtml(org);
+  res.send(successHtml);
 });
 
 
-// Optional test route
+// Get org information (Name and ID)
+app.get("/api/org-info", async (req, res) => {
+  const { type } = req.query;
+  
+  console.log(`\n🔵 [ORG INFO] Fetching organization details for ${type} org`);
+  
+  try {
+    const client = getSalesforceClient(type);
+    const orgInfo = await client.getOrgInfo();
+    
+    console.log(`✅ [ORG INFO] Retrieved: ${orgInfo.orgName} (${orgInfo.orgId})`);
+    
+    res.json(orgInfo);
+  } catch (error) {
+    console.log(`❌ [ORG INFO] Error: ${error.message}`);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// Get all Salesforce objects (metadata)
+app.get("/api/objects", async (req, res) => {
+  const { type } = req.query;
+  
+  console.log(`\n🔵 [OBJECTS] Fetching all objects from ${type} org`);
+  
+  try {
+    const client = getSalesforceClient(type);
+    const objects = await client.getAllObjects();
+    
+    console.log(`✅ [OBJECTS] Retrieved ${objects.count} objects from ${type} org`);
+    console.log(`   Standard: ${objects.objects.filter(o => !o.custom).length}, Custom: ${objects.objects.filter(o => o.custom).length}`);
+    
+    res.json(objects);
+  } catch (error) {
+    console.log(`❌ [OBJECTS] Error: ${error.message}`);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// Get fields for a specific Salesforce object
+app.get("/api/fields", async (req, res) => {
+  const { type, objectName } = req.query;
+  
+  console.log(`\n🔵 [FIELDS] Fetching fields for ${objectName} from ${type} org`);
+  
+  if (!objectName) {
+    console.log('❌ [FIELDS] Object name is required');
+    return res.status(400).json({ error: "Object name is required." });
+  }
+  
+  try {
+    const client = getSalesforceClient(type);
+    const fields = await client.describeObject(objectName);
+    
+    const requiredCount = fields.fields.filter(f => f.required).length;
+    const customCount = fields.fields.filter(f => f.custom).length;
+    
+    console.log(`✅ [FIELDS] Retrieved ${fields.totalFields} fields for ${objectName}`);
+    console.log(`   Required: ${requiredCount}, Custom: ${customCount}`);
+    
+    res.json(fields);
+  } catch (error) {
+    console.log(`❌ [FIELDS] Error: ${error.message}`);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// Transfer Data API - Real implementation using helper classes
+app.post("/api/transfer", async (req, res) => {
+  const { objects, fieldMappings } = req.body;
+  
+  console.log('\n═══════════════════════════════════════════════════');
+  console.log('🚀 [TRANSFER] DATA TRANSFER INITIATED');
+  console.log('═══════════════════════════════════════════════════');
+  console.log(`   Objects to transfer: ${objects.length}`);
+  console.log(`   Objects: ${objects.map(o => o.label).join(', ')}`);
+  console.log(`   Field mappings configured: ${fieldMappings.length}`);
+  
+  // Verify both orgs are connected
+  if (!accessTokens.source || !accessTokens.target) {
+    console.log('❌ [TRANSFER] Both orgs must be connected');
+    return res.status(400).json({ 
+      success: false, 
+      error: "Both source and target orgs must be connected." 
+    });
+  }
+  
+  console.log('✅ [TRANSFER] Both orgs connected - proceeding with transfer');
+  
+  try {
+    // Create Salesforce clients for both orgs
+    const sourceClient = getSalesforceClient('source');
+    const targetClient = getSalesforceClient('target');
+    
+    console.log('✅ [TRANSFER] Salesforce clients initialized');
+    
+    // Create data transfer instance
+    const dataTransfer = new DataTransfer(sourceClient, targetClient);
+    
+    console.log('🔄 [TRANSFER] Starting data transfer...\n');
+    
+    // Execute transfer for all objects
+    const results = await dataTransfer.transferAll(objects, fieldMappings);
+    
+    // Calculate summary
+    const summary = DataTransfer.calculateSummary(results);
+    
+    console.log('\n═══════════════════════════════════════════════════');
+    console.log('✅ [TRANSFER] TRANSFER COMPLETED');
+    console.log('═══════════════════════════════════════════════════');
+    console.log(`   Total Objects: ${summary.totalObjects}`);
+    console.log(`   Total Records: ${summary.totalRecords}`);
+    console.log(`   ✓ Success: ${summary.successRecords}`);
+    console.log(`   ✗ Failed: ${summary.failedRecords}`);
+    console.log(`   Objects Status: ${summary.objectsSuccess} success, ${summary.objectsPartial} partial, ${summary.objectsFailed} failed, ${summary.objectsSkipped} skipped`);
+    console.log('═══════════════════════════════════════════════════\n');
+    
+    // Return complete response
+    res.json({
+      success: true,
+      message: 'Transfer process completed!',
+      results: results,
+      summary: summary,
+      timestamp: new Date().toISOString()
+    });
+    
+  } catch (error) {
+    console.error('\n❌ [TRANSFER] Transfer failed with error:');
+    console.error(`   Error: ${error.message}`);
+    console.error(`   Stack: ${error.stack}\n`);
+    
+    res.status(500).json({ 
+      success: false, 
+      error: error.message 
+    });
+  }
+});
+
+// Test route - Now using SalesforceClient helper
 app.get("/api/fetch-accounts", async (req, res) => {
   const { type } = req.query;
-  const creds = accessTokens[type];
-  if (!creds) return res.status(400).json({ error: "Org not connected yet." });
+  
+  console.log(`\n🔵 [TEST] Fetching sample accounts from ${type} org`);
 
   try {
-    const query = "SELECT Id, Name, Website FROM Account LIMIT 5";
-    const url = `${creds.instance_url}/services/data/v57.0/query?q=${encodeURIComponent(query)}`;
-    const response = await axios.get(url, {
-      headers: { Authorization: `Bearer ${creds.access_token}` },
-    });
-    res.json(response.data.records);
+    const client = getSalesforceClient(type);
+    const accounts = await client.query("SELECT Id, Name, Website FROM Account LIMIT 5");
+    
+    console.log(`✅ [TEST] Retrieved ${accounts.length} sample accounts`);
+    
+    res.json(accounts);
   } catch (error) {
-    res.status(500).json({ error: error.response?.data || error.message });
+    console.log(`❌ [TEST] Error: ${error.message}`);
+    res.status(400).json({ error: error.message });
   }
 });
 
@@ -98,7 +269,12 @@ app.get("/api/message", (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
+  console.log('\n╔═══════════════════════════════════════════════════╗');
+  console.log('║   Mass Data Transfer Server                       ║');
+  console.log('╚═══════════════════════════════════════════════════╝');
+  console.log(`🚀 Server running at http://localhost:${PORT}`);
+  console.log(`📝 Ready to accept connections`);
+  console.log(`⏰ Started at ${new Date().toLocaleString()}\n`);
 });
 
 

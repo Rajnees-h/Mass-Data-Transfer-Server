@@ -1,0 +1,99 @@
+
+
+====================== First index.js File ==========================
+\
+const express = require("express");
+const cors = require("cors");
+const axios = require("axios");
+
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+
+
+
+app.use(cors());
+app.use(express.json());
+
+
+
+// For Authorization Callback url
+app.get("/oauth/callback", async (req, res) => {
+  const authCode = req.query.code;
+  if (!authCode) return res.send("No authorization code received");
+
+  try {
+    // Exchange code for access token
+    const params = new URLSearchParams();
+    params.append("grant_type", "authorization_code");
+    params.append("code", authCode);
+    params.append("client_id", CLIENT_ID);
+    params.append("client_secret", CLIENT_SECRET);
+    params.append("redirect_uri", REDIRECT_URI);
+
+    const response = await axios.post(
+      "https://login.salesforce.com/services/oauth2/token",
+      params
+    );
+
+    console.log("Access Token:", response.data.access_token);
+    res.send("Authorization successful! Check server console for access token.");
+
+    console.log("Refresh Token:", response.data.refresh_token);
+    console.log("Instance URL:", response.data.instance_url);
+
+    accessToken = response.data.access_token;
+    instanceUrl = response.data.instance_url;
+
+    fetchAccounts();
+
+
+  } catch (err) {
+    console.error(err.response?.data || err.message);
+    res.send("Error exchanging code for access token.");
+  }
+});
+
+
+app.get("/", (req, res) => {
+    res.send("Node.js server is running!");
+});
+
+app.get("/api/message", (req, res) => {
+    res.json({ message: "Hello from server!" });
+});
+
+
+async function fetchAccounts() {
+  try {
+    const soql = "SELECT Id, Name, Website FROM Account LIMIT 5";
+    const url = `${instanceUrl}/services/data/v57.0/query?q=${encodeURIComponent(soql)}`;
+
+    const response = await axios.get(url, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+
+    console.log("Fetched Accounts:");
+    response.data.records.forEach(acc => {
+      console.log(`Id: ${acc.Id}, Name: ${acc.Name}, Website: ${acc.Website}`);
+    });
+
+  } catch (error) {
+    if (error.response) {
+      console.error("Error fetching accounts:", error.response.data);
+    } else {
+      console.error("Error:", error.message);
+    }
+  }
+}
+
+// Step 2: Start server
+app.listen(PORT, () => {
+  console.log(`Server running at http://localhost:${PORT}`);
+  console.log("Open this URL in browser to start OAuth:");
+  console.log(`https://login.salesforce.com/services/oauth2/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${REDIRECT_URI}&scope=full refresh_token`);
+});
+ ================================== First Index.js File =======================
